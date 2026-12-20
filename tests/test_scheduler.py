@@ -178,6 +178,77 @@ def test_pending_work_runs_when_tag_is_released():
     assert scheduler.running["cpu"] == 1
 
 
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancelled"])
+@pytest.mark.parametrize("count", [2, 300])
+def test_already_completed_futures_drain_pending_work(monkeypatch, caplog, outcome, count):
+    scheduler, runtime = make_scheduler({"cpu": 1})
+    _, blocker_proxy = queue_work(scheduler, runtime, "blocker", "cpu")
+    queued = [queue_work(scheduler, runtime, str(i), "cpu") for i in range(count)]
+
+    def schedule_completed(fn, args=(), timeout=None):
+        future = Future()
+        runtime.pool.calls.append((fn, args, timeout))
+        if outcome == "success":
+            future.set_result(42)
+        elif outcome == "failure":
+            future.set_exception(ValueError("task failed"))
+        else:
+            future.cancel()
+        return future
+
+    monkeypatch.setattr(runtime.pool, "schedule", schedule_completed)
+    runtime.pool.futures[0].set_result("released")
+
+    assert not caplog.records, "Completion callbacks must not raise"
+    assert scheduler.pending == []
+    assert scheduler.futures == {}
+    assert scheduler.running["cpu"] == 0
+    assert [call[1][2] for call in runtime.pool.calls[1:]] == [node.id for node, _ in queued]
+    assert blocker_proxy.result() == "released"
+    for node, proxy in queued:
+        assert proxy.done()
+        if outcome == "success":
+            assert node.status is Status.FINISHED
+            assert proxy.result() == 42
+        elif outcome == "failure":
+            assert node.status is Status.FAILED
+            with pytest.raises(ValueError, match="task failed"):
+                proxy.result()
+        else:
+            assert node.status is Status.CANCELLED
+            with pytest.raises(CancelledError):
+                proxy.result()
+
+
+def test_immediate_scheduling_failure_does_not_strand_pending_work(monkeypatch):
+    scheduler, runtime = make_scheduler({"cpu": 1})
+    queue_work(scheduler, runtime, "blocker", "cpu")
+    failed, failed_proxy = queue_work(scheduler, runtime, "failed", "cpu")
+    next_node, next_proxy = queue_work(scheduler, runtime, "next", "cpu")
+    original_schedule = runtime.pool.schedule
+    attempted = []
+
+    def fail_first(fn, args=(), timeout=None):
+        attempted.append(args[2])
+        if len(attempted) == 1:
+            raise RuntimeError("pool rejected submission")
+        return original_schedule(fn, args=args, timeout=timeout)
+
+    monkeypatch.setattr(runtime.pool, "schedule", fail_first)
+    runtime.pool.futures[0].set_result(None)
+
+    assert attempted == [failed.id, next_node.id]
+    assert failed.status is Status.FAILED
+    with pytest.raises(RuntimeError, match="pool rejected submission"):
+        failed_proxy.result()
+    assert next_node.id in scheduler.futures
+    assert scheduler.pending == []
+    assert scheduler.running["cpu"] == 1
+    scheduler.futures[next_node.id].set_result(42)
+    assert next_proxy.result() == 42
+    assert scheduler.running["cpu"] == 0
+
+
 def test_pending_cancellation_removes_work_without_consuming_tag():
     scheduler, runtime = make_scheduler({"cpu": 1})
     first, _ = queue_work(scheduler, runtime, "first", "cpu")

@@ -26,6 +26,7 @@ class Scheduler:
         self.client = Client(runtime.id, runtime.verbose, self.requests)
         self.lock = RLock()
         self._stopped = False
+        self._scheduling = False
 
         # Worker requests are handled without blocking the main thread.
         self.thread = Thread(target=self._run, daemon=True)
@@ -231,14 +232,24 @@ class Scheduler:
 
     def _schedule_pending(self):
         """Schedule queued work whose tag now has capacity."""
-        for work in list(self.pending):
-            tag = work[3]
+        # An already completed future can call back into this method immediately.
+        if self._scheduling:
+            return
 
-            if not self._can_schedule(tag):
-                continue
+        self._scheduling = True
+        try:
+            while True:
+                work = next(
+                    (work for work in self.pending if self._can_schedule(work[3])),
+                    None,
+                )
+                if work is None:
+                    return
 
-            self.pending.remove(work)
-            self._schedule(*work)
+                self.pending.remove(work)
+                self._schedule(*work)
+        finally:
+            self._scheduling = False
 
     def _run(self):
         """Handle messages sent back by worker processes."""
